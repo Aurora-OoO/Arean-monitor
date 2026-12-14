@@ -24,10 +24,14 @@ function getAlertThreshold(total) {
   return null;                                // 样本不足，不报警
 }
 
-// 将告警摘要写入 GitHub Actions output
+// 真名和匿名 ID 的对应关系只在同一运行器内传递，避免出现在 Actions 步骤日志中。
 async function writeAlertSummary(text) {
-  if (!process.env.GITHUB_OUTPUT) return;
   const fs = await import('node:fs');
+  if (process.env.ALERT_SUMMARY_FILE) {
+    fs.writeFileSync(process.env.ALERT_SUMMARY_FILE, text, { mode: 0o600 });
+    return;
+  }
+  if (!process.env.GITHUB_OUTPUT) return;
   fs.appendFileSync(
     process.env.GITHUB_OUTPUT,
     `alert_summary<<__ALERT_SUMMARY_EOF__\n${text}\n__ALERT_SUMMARY_EOF__\n`
@@ -187,6 +191,7 @@ for (const log of modelStatsRecords) {
       typeLabel,
       total: 0,
       errors: 0,
+      failedUpstreams: new Set(),
       errorDetails: [],
       tracePairs: [],
     };
@@ -201,6 +206,11 @@ for (const log of modelStatsRecords) {
     if (isClientError) continue;
 
     modelStats[key].errors++;
+    // 只展示计入告警的失败上游，避免把成功的备用路由标成故障模型。
+    const upstreamModel = typeof log.upstreamModel === 'string' ? log.upstreamModel.trim() : '';
+    if (/^model_/i.test(model) && upstreamModel && !/^model_/i.test(upstreamModel)) {
+      modelStats[key].failedUpstreams.add(upstreamModel);
+    }
     if (!sampleFailedLog) sampleFailedLog = log;
 
     // 按失败记录收集 traceId 和上游 request_id（同一行展示，最多保留 5 条）
@@ -308,6 +318,7 @@ for (const [key, stats] of Object.entries(modelStats)) {
   if (isAbnormal) {
     downModels.push({
       name: stats.model,
+      upstreamModels: [...stats.failedUpstreams],
       typeLabel: stats.typeLabel,
       errors: stats.errors,
       total: stats.total,
@@ -346,6 +357,7 @@ if (hasModelAlert || hasVolumeAlert) {
           return {
             typeLabel: m.typeLabel,
             name: m.name,
+            upstreamModels: m.upstreamModels,
             errors: m.errors,
             total: m.total,
             successRate: Number((m.successRate * 100).toFixed(1)),
