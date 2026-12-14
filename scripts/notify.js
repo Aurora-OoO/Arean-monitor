@@ -1,6 +1,11 @@
+import { existsSync, readFileSync } from 'node:fs';
+
 const WEBHOOK_URL = process.env.DINGTALK_WEBHOOK_URL;
 const ADMIN_URL = process.env.GLOBALCALL_BASE_URL || '';
-const ALERT_SUMMARY = process.env.ALERT_SUMMARY || '';
+const summaryFile = process.env.ALERT_SUMMARY_FILE;
+const ALERT_SUMMARY = summaryFile && existsSync(summaryFile)
+  ? readFileSync(summaryFile, 'utf8')
+  : process.env.ALERT_SUMMARY || '';
 
 const DRY_RUN = process.env.DINGTALK_DRY_RUN === '1';
 
@@ -38,8 +43,11 @@ function renderTraceLines(pairs = []) {
 
 // 每个模型三行：模型名 / 指标 / 错误码，下面再跟一组排查 ID
 function renderModelLines(m) {
+  const displayName = m.upstreamModels?.length
+    ? `${m.upstreamModels.join('、')}（${m.name}）`
+    : m.name;
   const lines = [
-    `**【${m.typeLabel}】${m.name}**`,
+    `**【${m.typeLabel}】${displayName}**`,
     `失败 ${m.errors} / 总 ${m.total} 次 · 成功率 ${m.successRate}%（阈值 ${m.threshold}%）`,
   ];
   if (m.errorCode) lines.push(`错误码 ${m.errorCode}`);
