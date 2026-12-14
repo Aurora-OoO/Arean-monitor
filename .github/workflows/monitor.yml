@@ -14,7 +14,6 @@ jobs:
         with:
           node-version: '22'
       - name: Check Global Call API
-        id: check
         env:
           ALERT_SUMMARY_FILE: ${{ runner.temp }}/global-call-alert.json
           GLOBALCALL_BASE_URL: ${{ secrets.GLOBALCALL_BASE_URL }}
@@ -25,7 +24,6 @@ jobs:
         if: failure()
         env:
           DINGTALK_WEBHOOK_URL: ${{ secrets.DINGTALK_WEBHOOK_URL }}
-          ALERT_SUMMARY_FILE: ${{ runner.temp }}/global-call-alert.json
           GLOBALCALL_BASE_URL: ${{ secrets.GLOBALCALL_BASE_URL }}
-          ALERT_SUMMARY: ${{ steps.check.outputs.alert_summary }}
+          ALERT_SUMMARY_FILE: ${{ runner.temp }}/global-call-alert.json
         run: node scripts/notify.js
