@@ -27,21 +27,38 @@ function parseSummary(raw) {
   return null;
 }
 
-// 单个错误最多展示 5 条 ID：优先 traceId，无 traceId 才回退 request_id；标签独占一行
-const MAX_IDS_PER_ERROR = 5;
-const LINE_BREAK = '  \n';   // 钉钉 markdown 里单 \n 是软换行（会并成一行），行尾两个空格才是硬换行
+const MAX_IDS_PER_MODEL = 5;
+const LINE_BREAK = '  \n';
 
 function renderTraceLines(pairs = []) {
-  const traceIds = pairs.map(pair => pair.traceId).filter(Boolean).slice(0, MAX_IDS_PER_ERROR);
-  if (traceIds.length > 0) return ['traceId:', ...traceIds];
-
-  const requestIds = pairs.map(pair => pair.requestId).filter(Boolean).slice(0, MAX_IDS_PER_ERROR);
-  if (requestIds.length > 0) return ['request_id:', ...requestIds];
-
+  for (const [key, label] of [['traceId', 'traceId'], ['requestId', 'request_id'], ['callId', 'callId']]) {
+    const ids = [...new Set(pairs.map(pair => pair[key]).filter(Boolean))];
+    if (ids.length) return [`${label}:`, ...ids.slice(0, MAX_IDS_PER_MODEL)];
+  }
   return [];
 }
 
-// 每个模型三行：模型名 / 指标 / 错误码，下面再跟一组排查 ID
+function renderGroup(group) {
+  const title = group.name ? `【${group.typeLabel}】${group.name}` : '【网关】未识别模型的请求';
+  const lines = [`**${title}**`];
+  for (const row of group.rows) {
+    const alias = row.name && row.name !== group.name ? `（${row.name}）` : '';
+    const source = row.source === '其他' && !alias && group.rows.length === 1 ? '' : `${row.source}${alias} · `;
+    const status = row.triggered ? `**${row.state}**` : row.state;
+    lines.push(`${source}${status} · 调用成功率 ${row.successRate}%（${row.total - row.errors}/${row.total}）`);
+    if (row.triggered && row.upstreamModels.length > 1) {
+      lines.push(`失败上游 ${row.upstreamModels.join('、')}`);
+    }
+    if (row.errorCounts.length) {
+      const codes = row.errorCounts.map(([code, count]) => `${code === 'refusal' ? '拒答 refusal' : code} × ${count}`);
+      lines.push(`失败 ${row.errors} 次 · ${codes.join('，')}`);
+    }
+  }
+  lines.push(...renderTraceLines(group.rows.flatMap(row => row.tracePairs)));
+  return lines;
+}
+
+// 兼容旧版摘要中的单个错误码。
 function renderModelLines(m) {
   const displayName = m.upstreamModels?.length
     ? `${m.upstreamModels.join('、')}（${m.name}）`
@@ -50,7 +67,11 @@ function renderModelLines(m) {
     `**【${m.typeLabel}】${displayName}**`,
     `失败 ${m.errors} / 总 ${m.total} 次 · 成功率 ${m.successRate}%（阈值 ${m.threshold}%）`,
   ];
-  if (m.errorCode) lines.push(`错误码 ${m.errorCode}`);
+  if (m.errorCounts?.length) {
+    for (const [code, count] of m.errorCounts) lines.push(`- ${code} × ${count}`);
+  } else if (m.errorCode) {
+    lines.push(`错误码 ${m.errorCode}`);
+  }
   lines.push(...renderTraceLines(m.tracePairs));
   return lines;
 }
@@ -63,21 +84,28 @@ function renderMessage() {
   if (payload) {
     const subtitle = [`近 ${payload.lookbackMinutes} 分钟`];
     if (payload.volume) subtitle.push('总调用量偏低');
-    if (payload.models?.length > 0) subtitle.push(`${payload.models.length} 个模型异常`);
+    const groups = payload.models ?? [];
+    const modelCount = groups.filter(group => group.name).length;
+    if (modelCount) subtitle.push(`${modelCount} 个模型异常`);
+    if (groups.some(group => !group.name)) subtitle.push('网关异常');
+    if (groups.length && payload.threshold != null) subtitle.push(`告警类错误占比 ≥ ${100 - payload.threshold}%`);
     blocks.push([`> ${subtitle.join(' · ')}`]);
+    if (payload.warning) blocks.push([payload.warning]);
 
     if (payload.volume) {
       blocks.push(['**平台总调用量异常**', `近 ${payload.lookbackMinutes} 分钟仅 ${payload.volume.calls} 次调用（阈值 ${payload.volume.threshold} 次）`]);
     }
 
-    for (const m of payload.models ?? []) {
-      blocks.push(renderModelLines(m));
+    for (const m of groups) {
+      blocks.push(m.rows ? renderGroup(m) : renderModelLines(m));
     }
 
-    // 任一模型成功率为 0 时，追加加粗提示并 @所有人（markdown 内嵌 <at> 不生效，靠消息体 at 字段触发）
-    if (payload.models?.some(m => m.successRate === 0)) {
+    // 保持原有全员提醒范围：每一次请求都命中告警失败条件才 @所有人。
+    if (groups.some(m => m.rows
+      ? m.rows.some(row => row.triggered && row.alertErrors === row.total)
+      : m.alertErrors == null ? m.successRate === 0 : m.alertErrors === m.total)) {
       atAll = true;
-      blocks.push(['**模型成功率为0**', '@所有人']);
+      blocks.push(['**有一组调用全部失败**', '@所有人']);
     }
   } else {
     const fallback = ALERT_SUMMARY || `监控脚本执行失败告警：无法查询 Global Call 使用日志（API 异常或请求超时）`;

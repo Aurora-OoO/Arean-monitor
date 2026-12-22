@@ -12,16 +12,20 @@ const ROOT = BASE_URL.replace(/\/+$/, '');
 const LOOKBACK_MINUTES = 5;             // 回看最近 5 分钟的日志
 const PAGE_SIZE = 100;                  // API 最大支持 100 条/页
 const MAX_PAGES = 100;                  // 最多翻 100 页（10,000 条），防止异常时无限请求
-const MIN_CALLS_FOR_ALERT = 4;          // 单个模型 5 分钟内调用次数低于 4 次不报警
-const MIN_TOTAL_CALLS = 20;             // 5 分钟总调用量低于 40 报警
+const MIN_CALLS_FOR_ALERT = 10;         // 同一模型的 Chat、Agent 分别判断
+const SUCCESS_THRESHOLD = 60;
+const MIN_TOTAL_CALLS = 20;             // 5 分钟总调用量低于 20 报警
 const REQUEST_TIMEOUT_MS = 15_000;
+const MODEL_LOOKUP_TIMEOUT_MS = 4_000;
 
-// 按调用量分档判定是否异常
-function getAlertThreshold(total) {
-  if (total >= 4 && total <= 5) return 0.4;   // 4-5 次：成功率低于 40% 报警
-  if (total >= 6 && total <= 8) return 0.6;   // 6-8 次：成功率低于 60% 报警
-  if (total >= 9) return 0.6;                 // 9 次及以上：成功率低于 60% 报警
-  return null;                                // 样本不足，不报警
+function exceedsErrorThreshold(stats, errors = stats.alertErrors) {
+  return stats.total >= MIN_CALLS_FOR_ALERT && errors * 100 >= stats.total * (100 - SUCCESS_THRESHOLD);
+}
+
+function successPercent(successes, total) {
+  const pct = 100 * successes / total;
+  // 单个窗口最多一万条，边界处多保留一位，避免把少量成功或失败抹掉。
+  return Number(pct.toFixed(pct < 0.1 || pct > 99.9 ? 2 : 1));
 }
 
 // 真名和匿名 ID 的对应关系只在同一运行器内传递，避免出现在 Actions 步骤日志中。
@@ -49,210 +53,197 @@ console.log(`Querying usage logs: ${startTime.toISOString()} ~ ${endTime.toISOSt
 // ELB 证书域名与地址不匹配，需要跳过 TLS 校验
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
-async function fetchPage(logType, pageNo) {
-  const params = new URLSearchParams({
-    startTime: startTime.toISOString(),
-    endTime: endTime.toISOString(),
+async function queryGlobalCall(path, params, signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS)) {
+  const res = await fetch(`${ROOT}/api/v1/aignite/${path}?${new URLSearchParams(params)}`, {
+    headers: {
+      'X-Global-Call-Admin-Key': ADMIN_KEY,
+      'Content-Type': 'application/json',
+    },
+    signal,
+  });
+  if (!res.ok) throw new Error(`API returned ${res.status} ${res.statusText}`);
+  const data = await res.json();
+  if (data.code !== 0 || data.success !== true) {
+    throw new Error(`API 业务异常: code=${data.code}, message=${data.message}`);
+  }
+  return data.data;
+}
+
+function fetchPage(logType, pageNo, { from, to, modelName, signal }) {
+  return queryGlobalCall('usage-logs/query', {
+    startTime: from.toISOString(),
+    endTime: to.toISOString(),
+    ...(modelName ? { modelName } : {}),
     logType,
     pageNo: String(pageNo),
     pageSize: String(PAGE_SIZE),
-  });
-  const url = `${ROOT}/api/v1/aignite/usage-logs/query?${params}`;
+  }, signal);
+}
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+function modelName(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  return /^unknown$/i.test(name) ? '' : name;
+}
 
+function upstreamName(value) {
+  const name = modelName(value);
+  return /^model_/i.test(name) ? '' : name;
+}
+
+// 选路前失败没有上游名称。只为需要告警的匿名模型查配置，所有分页共用一个超时。
+async function resolveMissingNames(models) {
+  const missing = new Set(models.filter(m => /^model_/i.test(m.name) && !m.upstreamModels.length)
+    .map(m => m.name));
+  if (!missing.size) return;
+
+  const keyword = missing.size === 1 ? [...missing][0] : 'model_';
+  const signal = AbortSignal.timeout(MODEL_LOOKUP_TIMEOUT_MS);
+  const resolved = new Map();
   try {
-    const res = await fetch(url, {
-      headers: {
-        'X-Global-Call-Admin-Key': ADMIN_KEY,
-        'Content-Type': 'application/json',
-      },
-      signal: controller.signal,
-    });
-
-    clearTimeout(timeout);
-
-    if (!res.ok) {
-      throw new Error(`API returned ${res.status} ${res.statusText}`);
+    for (let pageNo = 1; missing.size && pageNo <= MAX_PAGES; pageNo++) {
+      const page = await queryGlobalCall('models/overview', { keyword, pageNo, pageSize: PAGE_SIZE }, signal);
+      for (const model of page.records) {
+        const alias = model.name ?? model.modelName;
+        if (!missing.delete(alias)) continue;
+        const bound = (model.channels ?? []).filter(c => c.relationStatus === 1);
+        const active = bound.filter(c => c.channelStatus === 1);
+        // 全部渠道停用时也能查到绑定关系。存在不同候选名时不猜测故障上游。
+        const names = new Set((active.length ? active : bound)
+          .map(c => upstreamName(c.upstreamModelName)).filter(Boolean));
+        if (names.size === 1) resolved.set(alias, [...names]);
+      }
+      if (!page.records.length || pageNo * (page.pageSize || PAGE_SIZE) >= (page.total ?? 0)) break;
     }
-
-    const data = await res.json();
-    if (data.code !== 0 || data.success !== true) {
-      throw new Error(`API 业务异常: code=${data.code}, message=${data.message}`);
-    }
-    return data.data;
-  } catch (err) {
-    clearTimeout(timeout);
-    throw err;
+  } catch {
+    console.warn('模型名称查询失败，未解析的模型保留原始 ID');
+  }
+  for (const model of models) {
+    if (!model.upstreamModels.length && resolved.has(model.name)) model.upstreamModels = resolved.get(model.name);
   }
 }
 
-async function fetchAllRecords(logType) {
+async function fetchAllRecords(logType, range = { from: startTime, to: endTime }) {
   const records = [];
-  let total = 0;
   let pageNo = 1;
+  let fetched = 0;
+  const seen = new Set();
 
   while (pageNo <= MAX_PAGES) {
-    const data = await fetchPage(logType, pageNo);
-    total = data.total ?? 0;
+    const data = await fetchPage(logType, pageNo, range);
     const pageRecords = data.records ?? [];
+    fetched += pageRecords.length;
 
-    // 把 logType 补到每条记录上（兼容 API 未返回该字段的情况）
+    // 两种日志独立分页。同一 trace 可能包含不同的重试调用，不能按 trace 合并。
     for (const log of pageRecords) {
       if (!log.logType) log.logType = logType;
+      const id = String(log.callId || log.call_id || log.callID || '').trim();
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      records.push(log);
     }
-    records.push(...pageRecords);
 
-    if (pageRecords.length < PAGE_SIZE || records.length >= total) {
-      break;
-    }
+    const hasMore = data.hasMore ?? (data.total != null ? fetched < data.total : pageRecords.length === PAGE_SIZE);
+    if (!hasMore && !data.truncated && !data.scanLimitReached) break;
+    if (!hasMore || !pageRecords.length || pageNo === MAX_PAGES) throw new Error(`${logType} 日志未取全`);
     pageNo++;
   }
 
-  return { records, total, pages: pageNo };
+  return { records, pages: pageNo };
 }
 
-let allRecords = [];
-let totalModelCall = 0;
-let totalTaskSettlement = 0;
-let pagesModelCall = 0;
-let pagesTaskSettlement = 0;
-
+const logTypes = ['MODEL_CALL', 'TASK_SETTLEMENT'];
+const records = [];
 try {
-  const modelCallResult = await fetchAllRecords('MODEL_CALL');
-  const taskSettlementResult = await fetchAllRecords('TASK_SETTLEMENT');
-
-  allRecords = modelCallResult.records.concat(taskSettlementResult.records);
-  totalModelCall = modelCallResult.total;
-  totalTaskSettlement = taskSettlementResult.total;
-  pagesModelCall = modelCallResult.pages;
-  pagesTaskSettlement = taskSettlementResult.pages;
+  for (const type of logTypes) {
+    const result = await fetchAllRecords(type);
+    records.push(...result.records);
+    console.log(`${type}: 去重后 ${result.records.length} 条（${result.pages} 页）`);
+  }
 } catch (err) {
   console.error(`[API ERROR] 查询失败: ${err.message}`);
   await writeAlertSummary(`监控接口异常告警：无法查询 Global Call 使用日志，${err.message}`);
   process.exit(1);
 }
 
-if (allRecords.length === 0) {
-  const summary = JSON.stringify({
-    lookbackMinutes: LOOKBACK_MINUTES,
-    volume: { calls: 0, threshold: MIN_TOTAL_CALLS },
-    models: [],
-  });
-  await writeAlertSummary(summary);
-  console.error(`[VOLUME ALERT] 近 ${LOOKBACK_MINUTES} 分钟无任何调用记录（0 次，阈值 ${MIN_TOTAL_CALLS} 次）`);
-  process.exit(1);
+// 客户端名代表调用方，同一中继渠道可以同时承载 Chat 和 Agent。
+function callerType(log) {
+  const caller = (log.callerClientName || '').trim();
+  if (/^arena-agent(?:[:_-]|$)/i.test(caller)) return 'Agent';
+  if (/^arena-(?:client|chat)(?:[:_-]|$)/i.test(caller)) return 'Chat';
+  return '其他';
 }
 
-console.log(`获取 ${allRecords.length} 条调用记录`);
-console.log(`  - MODEL_CALL: ${totalModelCall} 条（${pagesModelCall} 页）`);
-console.log(`  - TASK_SETTLEMENT: ${totalTaskSettlement} 条（${pagesTaskSettlement} 页）\n`);
-const records = allRecords;
-
-// 已过期任务不计入模型成功率/失败统计，但保留在总调用量中
-const modelStatsRecords = records.filter(log => log.status !== 'EXPIRED');
-const expiredCount = records.length - modelStatsRecords.length;
-if (expiredCount > 0) {
-  console.log(`（其中 ${expiredCount} 条 EXPIRED 已过期任务不计入模型告警统计）\n`);
+function classifyFailure(log) {
+  const code = String(log.errorCode || '').split(': ', 1)[0].trim();
+  const category = String(log.errorCategory || '').trim();
+  // PRE_SEND 在选路前被拒绝时没有 upstreamStatus，例如请求体过大返回的 HTTP_413。
+  const httpCode = Number(/^HTTP_(\d{3})$/i.exec(code)?.[1]);
+  const status = Number(log.upstreamStatus) || httpCode || Number(log.statusCode);
+  const refusal = /^refusal$/i.test(code) || /^refusal$/i.test(category);
+  const limited = status === 429 || httpCode === 429;
+  const clientError = !limited && (status >= 400 && status < 500 || category === 'BAD_REQUEST');
+  const label = refusal ? 'refusal' : code || (status >= 400 ? `HTTP_${status}` : category || '未返回错误码');
+  return {
+    code: label.replace(/[\r\n]/g, ' ').slice(0, 50),
+    limited,
+    refusal,
+    actionable: !refusal && !clientError,
+  };
 }
 
-// ─── 总调用量告警 ───────────────────────────────────
-const volumeAlert = records.length < MIN_TOTAL_CALLS
-  ? `平台总调用量异常告警：近 ${LOOKBACK_MINUTES} 分钟仅 ${records.length} 次调用（阈值 ${MIN_TOTAL_CALLS} 次）`
-  : null;
-
-if (volumeAlert) {
-  console.error(`[VOLUME ALERT] ${volumeAlert}`);
-}
-
-// ─── 按日志类型 + 模型统计 ───────────────────────────
-function getLogTypeLabel(logType) {
-  if (logType === 'TASK_SETTLEMENT') return '生图模型';
-  if (logType === 'MODEL_CALL') return '问答模型';
-  return '其他模型';
-}
-
-const modelStats = {};
-let sampleFailedLog = null;
-
-for (const log of modelStatsRecords) {
-  const model = log.modelName || 'unknown';
-  const logType = log.logType || 'MODEL_CALL';
-  const typeLabel = getLogTypeLabel(logType);
-  const key = `${logType}::${model}`;
-  const isSuccess = log.status === 'SUCCESS' || log.status === 'SUCCEEDED';
-  const isFailed = !isSuccess || log.rejected === true;
-
-  if (!modelStats[key]) {
-    modelStats[key] = {
-      model,
-      logType,
-      typeLabel,
-      total: 0,
-      errors: 0,
-      failedUpstreams: new Set(),
-      errorDetails: [],
-      tracePairs: [],
-    };
-  }
-
-  modelStats[key].total++;
-
-  if (isFailed) {
-    // 跳过客户端错误（4xx 但 429 除外），只关注模型侧/服务端异常
-    const upstream = log.upstreamStatus;
-    const isClientError = upstream && upstream >= 400 && upstream < 500 && upstream !== 429;
-    if (isClientError) continue;
-
-    modelStats[key].errors++;
-    // 只展示计入告警的失败上游，避免把成功的备用路由标成故障模型。
-    const upstreamModel = typeof log.upstreamModel === 'string' ? log.upstreamModel.trim() : '';
-    if (/^model_/i.test(model) && upstreamModel && !/^model_/i.test(upstreamModel)) {
-      modelStats[key].failedUpstreams.add(upstreamModel);
+function collectStats(logs) {
+  const statsByKey = new Map();
+  const unassigned = new Map();
+  for (const log of logs) {
+    if (log.status === 'EXPIRED') continue;
+    const name = modelName(log.modelName) || modelName(log.requestedModelName) || upstreamName(log.upstreamModel);
+    const { logType } = log;
+    const source = callerType(log);
+    const failure = classifyFailure(log);
+    const success = ['SUCCESS', 'SUCCEEDED'].includes(log.status) && log.rejected !== true && !failure.refusal;
+    if (!name && !success) {
+      unassigned.set(failure.code, (unassigned.get(failure.code) || 0) + 1);
+      if (!failure.actionable) continue;
     }
-    if (!sampleFailedLog) sampleFailedLog = log;
-
-    // 按失败记录收集 traceId 和上游 request_id（同一行展示，最多保留 5 条）
-    const traceId = findTraceId(log);
-    const upstreamRequestId = findUpstreamRequestId(log);
-    if ((traceId || upstreamRequestId) && modelStats[key].tracePairs.length < 5) {
-      modelStats[key].tracePairs.push({
-        traceId: traceId || null,
-        requestId: upstreamRequestId || null,
+    const key = JSON.stringify([logType, name, source]);
+    if (!statsByKey.has(key)) {
+      statsByKey.set(key, {
+        key, name, logType, source, total: 0, successes: 0, alertErrors: 0, limited: 0,
+        upstreams: new Set(), failedUpstreams: new Set(), errorCounts: new Map(), tracePairs: [],
+        canFilterByName: true,
       });
     }
-
-    if (modelStats[key].errorDetails.length < 3) {
-      let code = log.errorCode ?? log.errorCategory ?? '';
-      const msg = log.errorMessage ?? '';
-      if (!code && msg) {
-        code = msg;
-      }
-      if (!code) {
-        code = 'UNKNOWN';
-      }
-      modelStats[key].errorDetails.push(`${code}${msg && msg !== code ? ': ' + msg : ''}`);
+    const stats = statsByKey.get(key);
+    stats.total++;
+    if (log.modelName !== name) stats.canFilterByName = false;
+    const upstream = upstreamName(log.upstreamModel);
+    if (/^model_/i.test(name) && upstream) {
+      stats.upstreams.add(upstream);
+      if (!success) stats.failedUpstreams.add(upstream);
+    }
+    if (success) {
+      stats.successes++;
+      continue;
+    }
+    stats.errorCounts.set(failure.code, (stats.errorCounts.get(failure.code) || 0) + 1);
+    if (!failure.actionable) continue;
+    stats.alertErrors++;
+    if (failure.limited) stats.limited++;
+    if (stats.tracePairs.length >= 5) continue;
+    const traceId = findTraceId(log);
+    const requestId = findUpstreamRequestId(log);
+    const callId = log.callId || log.call_id || log.callID;
+    const id = traceId || requestId || callId;
+    if (id && !stats.tracePairs.some(pair => (pair.traceId || pair.requestId || pair.callId) === id)) {
+      stats.tracePairs.push({ traceId, requestId, callId });
     }
   }
+  if (unassigned.size) console.log('未识别模型的失败记录', Object.fromEntries(unassigned));
+  return statsByKey;
 }
 
-// 调试：如果存在失败记录却一条排查 ID 都没收集到，打印一次原始字段名和候选值
-if (sampleFailedLog) {
-  const anyTracePairs = Object.values(modelStats).some(s => s.tracePairs.length > 0);
-  if (!anyTracePairs) {
-    console.log('⚠ 失败日志中未找到 traceId / request_id，原始字段名：');
-    console.log(Object.keys(sampleFailedLog).sort().join(', '));
-    const idFields = ['traceId', 'trace_id', 'callId', 'call_id', 'requestId', 'request_id', 'upstreamRequestId'];
-    for (const key of idFields) {
-      if (sampleFailedLog[key]) console.log(`  ${key}: ${sampleFailedLog[key]}`);
-    }
-  }
-}
-
-// 从日志记录中查找 traceId（兼容多种字段命名）
 function findTraceId(log) {
-  const candidates = ['traceId', 'trace_id', 'traceID', 'callId', 'call_id', 'callID'];
+  const candidates = ['traceId', 'trace_id', 'traceID'];
   for (const key of candidates) {
     if (log[key]) return String(log[key]);
   }
@@ -280,99 +271,93 @@ function findUpstreamRequestId(log) {
   return null;
 }
 
-// 拼接排查 ID（仅用于 Actions 日志输出，钉钉消息由 notify.js 排版）
-const MAX_LOG_TRACE_PAIRS = 3;
-
-function formatTraceInfo(m) {
-  const shown = m.tracePairs.slice(0, MAX_LOG_TRACE_PAIRS);
-  if (shown.length === 0) return '';
-
-  const lines = shown.map(pair => {
-    const ids = [];
-    if (pair.requestId) ids.push(`request_id=${pair.requestId}`);
-    if (pair.traceId) ids.push(`traceId=${pair.traceId}`);
-    return ids.join(' ');
-  });
-
-  const rest = m.tracePairs.length - shown.length;
-  if (rest > 0) lines.push(`其余 ${rest} 条略`);
-  return '\n' + lines.map(line => `      - ${line}`).join('\n');
+// 429 是触发阈值的决定因素时才回查，避免延迟独立的超时、5xx 及全部失败告警。
+function needsPrevious(stats) {
+  return exceedsErrorThreshold(stats) && stats.alertErrors < stats.total &&
+    !exceedsErrorThreshold(stats, stats.alertErrors - stats.limited);
 }
 
-// ─── 逐模型判定 ─────────────────────────────────────
-const downModels = [];
-
-for (const [key, stats] of Object.entries(modelStats)) {
-  const errorRate = stats.errors / stats.total;
-  const successRate = 1 - errorRate;
-  const threshold = getAlertThreshold(stats.total);
-  const isAbnormal = threshold !== null && successRate <= threshold;
-  const icon = isAbnormal ? '✗' : '✓';
-  const thresholdText = threshold !== null ? `阈值 ${(threshold * 100).toFixed(0)}%` : '样本不足';
-  console.log(`${icon} 【${stats.typeLabel}】${stats.model}: ${stats.total} 次调用, ${stats.errors} 次失败, 成功率 ${(successRate * 100).toFixed(1)}% (${thresholdText})`);
-  for (const detail of stats.errorDetails) {
-    console.log(`    → ${detail}`);
-  }
-
-  // 样本数足够且成功率低于对应档位阈值才判定为异常
-  if (isAbnormal) {
-    downModels.push({
-      name: stats.model,
-      upstreamModels: [...stats.failedUpstreams],
-      typeLabel: stats.typeLabel,
-      errors: stats.errors,
-      total: stats.total,
-      successRate,
-      threshold,
-      details: stats.errorDetails,
-      tracePairs: stats.tracePairs,
+async function loadPrevious(candidates, previous) {
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  for (const type of logTypes) {
+    const pending = candidates.filter(s => s.logType === type);
+    if (!pending.length) continue;
+    const name = pending[0].name;
+    // GC 时间范围为左闭右开。每种日志最多回查一个窗口，单模型时只取该模型。
+    const { records } = await fetchAllRecords(type, {
+      from: new Date(startTime.getTime() - LOOKBACK_MINUTES * 60_000),
+      to: startTime,
+      modelName: pending.every(s => s.canFilterByName && s.name === name) ? name : undefined,
+      signal,
     });
+    for (const [key, stats] of collectStats(records)) previous.set(key, stats);
   }
 }
 
-// ─── 判定结果 ───────────────────────────────────────
-const hasModelAlert = downModels.length > 0;
-const hasVolumeAlert = volumeAlert !== null;
-
-if (hasModelAlert) {
-  console.error(`\n[ALERT] ${downModels.length} 个模型异常：`);
-  for (const m of downModels) {
-    console.error(`  - ${m.name}: ${m.errors}/${m.total} 失败, 成功率 ${(m.successRate * 100).toFixed(1)}% (阈值 ${(m.threshold * 100).toFixed(0)}%)${formatTraceInfo(m)}`);
-  }
+function alertReason(stats, previous) {
+  if (!exceedsErrorThreshold(stats)) return '';
+  if (stats.alertErrors === stats.total) return '全部失败';
+  if (!needsPrevious(stats)) return '调用异常';
+  if (!previous || !(needsPrevious(previous) || exceedsErrorThreshold(previous, previous.limited))) return '';
+  return '连续两个窗口限流';
 }
 
-if (hasModelAlert || hasVolumeAlert) {
-  // 交给 notify.js 排版的结构化摘要（JSON 单行，避免分隔符与内容冲突）
-  const payload = {
-    lookbackMinutes: LOOKBACK_MINUTES,
-    volume: hasVolumeAlert ? { calls: records.length, threshold: MIN_TOTAL_CALLS } : null,
-    models: hasModelAlert
-      ? downModels.map(m => {
-          // 只取错误码部分，截断过长的描述
-          let errorCode = m.details[0] ?? '未知';
-          const colonIdx = errorCode.indexOf(': ');
-          if (colonIdx > 0) errorCode = errorCode.substring(0, colonIdx);
-          if (errorCode.length > 50) errorCode = errorCode.substring(0, 50) + '...';
-
-          return {
-            typeLabel: m.typeLabel,
-            name: m.name,
-            upstreamModels: m.upstreamModels,
-            errors: m.errors,
-            total: m.total,
-            successRate: Number((m.successRate * 100).toFixed(1)),
-            threshold: Math.round(m.threshold * 100),
-            errorCode,
-            tracePairs: m.tracePairs,
-          };
-        })
-      : [],
+function summarize(stats, previous) {
+  const reason = alertReason(stats, previous);
+  const successRate = successPercent(stats.successes, stats.total);
+  const errors = stats.total - stats.successes;
+  const errorCounts = [...stats.errorCounts].sort((a, b) => b[1] - a[1]);
+  const note = stats.total < MIN_CALLS_FOR_ALERT ? '样本不足' : needsPrevious(stats) ? '限流待确认' : '未触发';
+  const state = reason || note;
+  // 运行日志只输出原始名称。别名与真名的对应关系只进入私有告警文件。
+  console.log(`[${state}] ${stats.logType} ${stats.name || '未识别模型'} ${stats.source} ` +
+    `${stats.successes}/${stats.total} 成功，调用成功率 ${successRate}%`, Object.fromEntries(errorCounts));
+  return {
+    name: stats.name, logType: stats.logType, source: stats.source,
+    upstreamModels: [...(reason ? stats.failedUpstreams : stats.upstreams)],
+    total: stats.total, errors, successRate, alertErrors: stats.alertErrors, errorCounts,
+    state, triggered: Boolean(reason), tracePairs: reason ? stats.tracePairs : [],
   };
+}
 
-  const summary = JSON.stringify(payload);
-  await writeAlertSummary(summary);
+// 先独立判定，再合并通知。小流量或健康的另一端只提供上下文，不影响告警或全员提醒。
+function groupAlerts(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    const name = row.upstreamModels.length === 1 ? row.upstreamModels[0] : row.name;
+    const key = JSON.stringify([row.logType, name]);
+    if (!groups.has(key)) {
+      const typeLabel = row.logType === 'TASK_SETTLEMENT' ? '生图模型' : '问答模型';
+      groups.set(key, { name, typeLabel, rows: [] });
+    }
+    groups.get(key).rows.push(row);
+  }
+  const alerts = [...groups.values()].filter(group => group.rows.some(row => row.triggered));
+  for (const group of alerts) group.rows.sort((a, b) => Number(b.triggered) - Number(a.triggered));
+  return alerts;
+}
 
+const current = [...collectStats(records).values()];
+const previous = new Map();
+let warning;
+const pending = current.filter(needsPrevious);
+if (pending.length) {
+  try {
+    await loadPrevious(pending, previous);
+  } catch (err) {
+    warning = '上一窗口日志查询失败，未确认持续限流';
+    console.error(`[API ERROR] ${warning}：${err.message}`);
+  }
+}
+const rows = current.map(stats => summarize(stats, previous.get(stats.key)));
+await resolveMissingNames(rows.filter(row => row.triggered));
+const models = groupAlerts(rows);
+// 已过期任务和未解析出模型的请求仍计入本窗口的平台调用量。
+const volume = records.length < MIN_TOTAL_CALLS ? { calls: records.length, threshold: MIN_TOTAL_CALLS } : null;
+if (models.length || volume || warning) {
+  await writeAlertSummary(JSON.stringify({
+    lookbackMinutes: LOOKBACK_MINUTES, threshold: SUCCESS_THRESHOLD, volume, models, warning,
+  }));
   process.exit(1);
 }
-
-console.log(`\n[PASS] 所有模型运行正常（共 ${Object.keys(modelStats).length} 个模型），5 分钟总调用量 ${records.length} 次。`);
+console.log(`[PASS] 未触发告警，近 ${LOOKBACK_MINUTES} 分钟共 ${records.length} 次调用。`);
